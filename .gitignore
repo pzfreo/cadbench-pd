@@ -1,0 +1,16 @@
+# Local runtime, dataset, and build artifacts
+.partup/
+benchmark_data/
+tested_models/
+work/
+results/
+
+# Python / OS noise
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store
+*.egg-info/
+dist/
+build/

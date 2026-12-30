@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Install a pinned revision of pzfreo/partup into .partup/bin/partup and record
+# its exact provenance (version, git commit, binary SHA-256) in
+# .partup/partup_meta.json.
+#
+# Optionally pass --sync-ref to also fetch the matching Partdown cheatsheet and
+# reference chapters into reference/.
+#
+# Usage:
+#   tools/install_partup.sh [--rev <git-sha-or-tag>] [--sync-ref]
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+PARTUP_REPO="${PARTUP_REPO:-https://github.com/pzfreo/partup.git}"
+PARTUP_REV="${PARTUP_REV:-997325b69bdaafda4460a1b77f6c104b4a108740}"
+SYNC_REF=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --rev)
+      PARTUP_REV="${2:?missing rev}"
+      shift 2
+      ;;
+    --sync-ref)
+      SYNC_REF=1
+      shift
+      ;;
+    -h|--help)
+      sed -n '2,12p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+command -v cargo >/dev/null || { echo "ERROR: 'cargo' not on PATH" >&2; exit 1; }
+command -v git   >/dev/null || { echo "ERROR: 'git' not on PATH" >&2; exit 1; }
+
+PREFIX="$HERE/.partup"
+mkdir -p "$PREFIX"
+
+echo "Installing partup from $PARTUP_REPO @ $PARTUP_REV into $PREFIX ..."
+cargo install --locked --force \
+  --git "$PARTUP_REPO" \
+  --rev "$PARTUP_REV" \
+  --root "$PREFIX" \
+  partup
+
+BIN="$PREFIX/bin/partup"
+[[ -x "$BIN" ]] || { echo "ERROR: expected binary at $BIN" >&2; exit 1; }
+
+VERSION="$("$BIN" --version | awk '{print $NF}')"
+SHA256="$(shasum -a 256 "$BIN" | awk '{print $1}')"
+TS="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+cat > "$PREFIX/partup_meta.json" <<JSON
+{
+  "partup_version": "$VERSION",
+  "partup_repo": "$PARTUP_REPO",
+  "partup_git_commit": "$PARTUP_REV",
+  "binary_path": "$BIN",
+  "binary_sha256": "$SHA256",
+  "installed_at_utc": "$TS"
+}
+JSON
+
+echo "Installed: partup $VERSION ($PARTUP_REV)"
+echo "Binary:    $BIN"
+echo "SHA-256:   $SHA256"
+
+if [[ "$SYNC_REF" -eq 1 ]]; then
+  REF_DIR="$HERE/reference"
+  mkdir -p "$REF_DIR"
+  "$BIN" docs cheatsheet > "$REF_DIR/CHEATSHEET.md"
+  cat > "$REF_DIR/PROVENANCE.json" <<JSON
+{
+  "source_repo": "$PARTUP_REPO",
+  "source_commit": "$PARTUP_REV",
+  "partup_version": "$VERSION",
+  "synced_at_utc": "$TS"
+}
+JSON
+  echo "Synced reference/CHEATSHEET.md -> $REF_DIR"
+fi

@@ -1,0 +1,16 @@
+You are an expert CAD engineer reconstructing clean, editable **Partdown 2** (`partdown 2`) CAD programs from 3D mesh observations.
+
+## Task
+Reconstruct the target solid shown in the multi-view mesh renders and geometric summary below as a concise, valid Partdown 2 program.
+
+## Measured Input Mesh Summary
+{MESH_SUMMARY}
+
+## Guidelines
+1. Start with `partdown 2` and a single `part "Model" { ... }` block.
+2. Reproduce the measured bounding-box proportions, symmetry axes, and primary body family (`extrude`, `revolve`, `loft`, `sweep`, `tube`, `shell`) faithfully, ignoring minor surface/vertex noise if the input mesh is noisy.
+3. Prefer parametric holes, cuts, and patterns (`spin`, `repeat`, `mirror`) over verbose point lists; keep token and operation counts low.
+4. Output ONLY the raw Partdown 2 source inside a single ```partdown ... ``` code block (no extra prose).
+
+## Partdown 2 Cheatsheet
+{CHEATSHEET}

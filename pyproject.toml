@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadbench-pd"
+version = "0.1.0"
+description = "Partdown + PartUp harness and evaluation adapter for MIT DeCoDE Lab CADBench"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+fetch = ["datasets>=2.20", "pillow>=10.0", "tqdm>=4.66"]
+eval = ["trimesh>=4.0", "scipy>=1.11", "numpy>=1.26"]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+include = ["cadbench_pd*"]

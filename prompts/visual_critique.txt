@@ -1,0 +1,15 @@
+Compare the TARGET input render(s) (first image) against your CURRENT Partdown 2 model's rendered contact sheet (second image).
+
+Current model metrics:
+- dimensions_mm: {DIMENSIONS}
+- faces: {FACES}, solids: {SOLIDS}, topology: {TOPOLOGY}
+
+Current Partdown 2 source:
+```partdown
+{CURRENT_CODE}
+```
+
+## Critique & Refine
+1. Identify the 1–3 largest geometric mismatches between TARGET and CURRENT (overall proportions/aspect ratios, missing or mis-placed holes/cutouts/ribs, wrong body family, inverted/mirrored asymmetry, or missing taper/chamfer/fillet).
+2. If CURRENT already matches TARGET closely and cleanly, return the exact same code unchanged.
+3. Otherwise output an improved, valid, concise Partdown 2 program inside a single ```partdown ... ``` code block (no extra prose).
