@@ -12,7 +12,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 PARTUP_REPO="${PARTUP_REPO:-https://github.com/pzfreo/partup.git}"
-PARTUP_REV="${PARTUP_REV:-997325b69bdaafda4460a1b77f6c104b4a108740}"
+PARTUP_REV="${PARTUP_REV:-5c5f0287e031665948470547cfeec90d450bd105}"
 SYNC_REF=0
 
 while [[ $# -gt 0 ]]; do
