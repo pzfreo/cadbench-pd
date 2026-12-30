@@ -10,7 +10,7 @@ A reproducible **[CADBench](https://anniedoris.github.io/CADBench/#Leaderboard)*
 - **Lightweight 2–3-turn direct-API loop** with a shared, prompt-cached Partdown syntax card (`reference/CHEATSHEET.md`, ~2.5k tokens) instead of heavy CLI agent sessions.
 - **Persistent warm `partup session` worker pool** (`cadbench_pd/partup_session.py`) for sub-second compile, syntax/model repair, and multi-view visual self-critique.
 - **CADBench-compatible JSONL output & provenance** (`tested_models/<run>/<modality>/r1/<split>.jsonl` + `run_meta.json`).
-- **Fair Partdown evaluation adapter (`cadbench_pd/code_metrics.py` & `cadbench_pd/evaluate.py`)** mirroring `anniedoris/CADBench`'s exact `IoU`, `SIoU`, `CD`, `VSR`, `token_count`, and `total_operations` contract, ready to upstream as `--language partdown`.
+- **Official scoring**: `cadbench_pd/evaluate.py` compiles Partdown with PartUp and passes the mesh to CADBench's own pinned `perform_evaluation`, so `IoU`, `SIoU`, `CD` and `VSR` are the leaderboard's metrics. `cadbench_pd/code_metrics.py` counts Partdown tokens and operations on the same principles as CADBench's CadQuery counter.
 
 ## Prerequisites
 
@@ -21,66 +21,55 @@ A reproducible **[CADBench](https://anniedoris.github.io/CADBench/#Leaderboard)*
 tools/install_partup.sh --sync-ref
 ```
 
-This builds `pzfreo/partup` at the pinned commit into `.partup/bin/partup`, records exact provenance in `.partup/partup_meta.json`, and syncs `reference/`.
+Install the pinned official CADBench scorer (and the published `claude4.7` per-sample logs used as a baseline) into `.cadbench/`:
+
+```sh
+tools/install_cadbench_eval.sh
+```
+
+`install_partup.sh` builds `pzfreo/partup` at the pinned commit into `.partup/bin/partup`, records exact provenance in `.partup/partup_meta.json`, and syncs `reference/`.
 
 ## Quick Start (Stratified Pilot)
 
 ### 1. Fetch a stratified pilot from Hugging Face (`DeCoDELab/CADBench`)
 
-Streams only the requested sample count per split (no full 18,000-sample download required for piloting):
+Samples each split evenly across easy/medium/hard with a fixed seed, reading only the needed columns (no full 78 GB download):
 
 ```sh
-# 10 samples per family (60 total) for single-view & multi-view image-to-CAD + GT STLs
-uv run --with datasets --with pillow python -m cadbench_pd.fetch_pilot \
-  --modalities singleview multiview \
-  --per-split 10 \
-  --out benchmark_data
+# 10 samples per family (60 total) + GT STLs
+uv run --extra fetch python -m cadbench_pd.fetch_pilot \
+  --modalities singleview multiview --per-split 10 --out benchmark_data
 ```
 
 ### 2. Generate Partdown programs (`tested_models/<run>/<modality>/r1/<split>.jsonl`)
 
 ```sh
-# Dry-run / mock smoke check (zero API cost, exercises partup session + JSONL writer)
-python3 -m cadbench_pd.generate \
-  --data-dir benchmark_data \
-  --modality singleview \
-  --splits benchB benchF \
-  --run pilot-mock \
-  --provider mock \
-  --jobs 4
+# Mock smoke check (zero API cost)
+python3 -m cadbench_pd.generate --modality singleview --run pilot-mock --provider mock
 
-# Live run with Anthropic / OpenAI / Gemini (2-turn compile + visual critique loop)
-ANTHROPIC_API_KEY=... python3 -m cadbench_pd.generate \
-  --data-dir benchmark_data \
-  --modality singleview \
-  --splits benchB benchF benchE benchA benchM benchO \
-  --run partup-0.2.24-claude-sonnet-2turn \
-  --provider anthropic \
-  --model claude-sonnet-4-6 \
-  --max-repair-turns 1 \
-  --visual-critique \
-  --jobs 16
+# One draft per sample: no repair, no critique
+ANTHROPIC_API_KEY=... python3 -m cadbench_pd.generate --modality singleview \
+  --run opus47-oneshot --provider anthropic --model claude-opus-4-7 --max-repair-turns 0 --jobs 8
+
+# Full harness: compile-error repair + visual critique
+ANTHROPIC_API_KEY=... python3 -m cadbench_pd.generate --modality singleview \
+  --run opus47-harness --provider anthropic --model claude-opus-4-7 \
+  --max-repair-turns 1 --visual-critique --jobs 8
 ```
+
+Samples whose API calls fail are listed in `run_meta.json` and left out of the JSONL; re-run the same command to fill them in.
 
 Supported providers: `anthropic`, `openai`, `gemini`, `mock`.
 
-### 3. Evaluate locally (IoU, SIoU, CD, VSR, Token Count, Op Count)
+### 3. Evaluate with the official scorer
 
 ```sh
-# Code metrics + PartUp execution VSR (zero extra CAD deps)
-python3 -m cadbench_pd.evaluate \
-  --model-dir tested_models/pilot-mock/singleview/r1 \
-  --gt-dir benchmark_data/gt_stl \
-  --jobs 4
-
-# Full geometric scoring (requires trimesh + scipy + cadquery or partup native STL export)
-uv run --python 3.12 --with trimesh --with scipy python -m cadbench_pd.evaluate \
-  --model-dir tested_models/pilot-mock/singleview/r1 \
-  --gt-dir benchmark_data/gt_stl \
-  --jobs 8
+uv run --python 3.12 --extra eval python -m cadbench_pd.evaluate \
+  --model-dir tested_models/opus47-harness/singleview/r1 \
+  --baseline .cadbench/tested_models/claude4.7/singleview/r1
 ```
 
-*(Note: Once [pzfreo/partup#298](https://github.com/pzfreo/partup/issues/298) lands direct binary STL export in `partup build` / `partup session`, `cadbench_pd/partup_session.py` automatically uses native STL export with zero OCCT/CadQuery dependency.)*
+`--baseline` prints a published model's results on exactly the same samples. Until [pzfreo/partup#298](https://github.com/pzfreo/partup/issues/298) adds direct STL export, PartUp's STEP output is meshed with CadQuery, using the same export defaults as the official scorer.
 
 ## Repository Layout
 
@@ -89,7 +78,8 @@ cadbench-pd/
 ├── AGENTS.md                   # Reproducibility & pure-Partdown isolation rules
 ├── pyproject.toml              # Package metadata & dependencies
 ├── tools/
-│   └── install_partup.sh       # Pinned partup installer + reference doc sync
+│   ├── install_partup.sh       # Pinned partup installer + reference doc sync
+│   └── install_cadbench_eval.sh # Pinned official CADBench scorer + baseline logs
 ├── reference/                  # Synced Partdown CHEATSHEET.md & PROVENANCE.json
 ├── prompts/
 │   ├── image_to_partdown.txt   # Initial image(s) -> Partdown prompt
@@ -99,9 +89,9 @@ cadbench-pd/
 │   ├── splits.py               # Official DeCoDELab/CADBench split & modality metadata
 │   ├── partup_session.py       # Warm persistent `partup session` client & mesh export
 │   ├── code_metrics.py         # Fair Partdown tokenizer & operation counter
-│   ├── fetch_pilot.py          # Streaming stratified pilot downloader
+│   ├── fetch_pilot.py          # Seeded, label-stratified pilot downloader
 │   ├── generate.py             # Lightweight multi-turn direct-API Partdown generator
-│   └── evaluate.py             # Local CADBench-compatible Partdown evaluator
+│   └── evaluate.py             # Runs the official CADBench scorer on Partdown output
 └── tests/                      # Unit & live partup session tests
 ```
 
