@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -87,10 +88,16 @@ class PartupSession:
             req["params"] = params
         self._proc.stdin.write(json.dumps(req) + "\n")
         self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
+        # A build that hangs would block forever; the official scorer allows 30 s per sample.
+        watchdog = threading.Timer(60, self._proc.kill)
+        watchdog.start()
+        try:
+            line = self._proc.stdout.readline()
+        finally:
+            watchdog.cancel()
         if not line:
             self.close()
-            raise RuntimeError(f"partup session EOF during op={op}")
+            raise RuntimeError(f"partup crashed or took over 60 s during op={op}")
         resp = json.loads(line)
         return resp.get("result", resp)
 

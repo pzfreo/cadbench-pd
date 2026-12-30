@@ -38,7 +38,7 @@ Samples each split evenly across easy/medium/hard with a fixed seed, reading onl
 ```sh
 # 10 samples per family (60 total) + GT STLs
 uv run --extra fetch python -m cadbench_pd.fetch_pilot \
-  --modalities singleview multiview --per-split 10 --out benchmark_data
+  --modalities singleview multiview mesh --per-split 10 --out benchmark_data
 ```
 
 ### 2. Generate Partdown programs (`tested_models/<run>/<modality>/r1/<split>.jsonl`)
@@ -59,7 +59,16 @@ ANTHROPIC_API_KEY=... python3 -m cadbench_pd.generate --modality singleview \
 
 Samples whose API calls fail are listed in `run_meta.json` and left out of the JSONL; re-run the same command to fill them in.
 
-Supported providers: `anthropic`, `openai`, `gemini`, `mock`.
+Supported providers: `codex`, `anthropic`, `openai`, `gemini`, `mock`.
+
+Mesh-to-CAD, using a ChatGPT login through the Codex CLI (no API key; API keys are removed from its environment):
+
+```sh
+uv run --python 3.12 --extra eval python -m cadbench_pd.generate --modality mesh \
+  --run astra63-mesh --provider codex --model gpt-6.3-astra --effort high --max-rounds 4 --jobs 8
+```
+
+The model gets measurements, cross-sections and eight views of the input mesh (`cadbench_pd/mesh_input.py`). Each program is compiled and compared with the input mesh; errors or differences go back to the model for up to `--max-rounds` calls, and the best program is kept. Codex runs without shell, file, web or app access, replies that used a tool are discarded, and programs that use `import` are rejected.
 
 ### 3. Evaluate with the official scorer
 
@@ -69,7 +78,7 @@ uv run --python 3.12 --extra eval python -m cadbench_pd.evaluate \
   --baseline .cadbench/tested_models/claude4.7/singleview/r1
 ```
 
-`--baseline` prints a published model's results on exactly the same samples. Until [pzfreo/partup#298](https://github.com/pzfreo/partup/issues/298) adds direct STL export, PartUp's STEP output is meshed with CadQuery, using the same export defaults as the official scorer.
+`--baseline` prints a published model's results on exactly the same samples. Meshes come from PartUp's own STL export.
 
 ## Repository Layout
 
@@ -84,13 +93,15 @@ cadbench-pd/
 ├── prompts/
 │   ├── image_to_partdown.txt   # Initial image(s) -> Partdown prompt
 │   ├── visual_critique.txt     # Side-by-side render critique & refinement prompt
-│   └── mesh_to_partdown.txt    # Mesh / noisy_mesh -> Partdown prompt
+│   ├── mesh_to_partdown.txt    # Mesh / noisy_mesh -> Partdown prompt
+│   └── mesh_refine.txt         # Measured differences -> improved program
 ├── cadbench_pd/
 │   ├── splits.py               # Official DeCoDELab/CADBench split & modality metadata
 │   ├── partup_session.py       # Warm persistent `partup session` client & mesh export
 │   ├── code_metrics.py         # Fair Partdown tokenizer & operation counter
 │   ├── fetch_pilot.py          # Seeded, label-stratified pilot downloader
-│   ├── generate.py             # Lightweight multi-turn direct-API Partdown generator
+│   ├── mesh_input.py           # Mesh measurements, views and comparison
+│   ├── generate.py             # Multi-turn Partdown generator (Codex CLI or direct API)
 │   └── evaluate.py             # Runs the official CADBench scorer on Partdown output
 └── tests/                      # Unit & live partup session tests
 ```

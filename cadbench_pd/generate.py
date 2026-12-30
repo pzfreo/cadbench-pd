@@ -51,9 +51,12 @@ def _b64_png(path: Path) -> str:
 
 
 class LLMClient:
-    """Minimal stdlib HTTP client supporting Anthropic, OpenAI, Gemini, and offline mock."""
+    """Minimal client for Anthropic, OpenAI and Gemini APIs, the Codex CLI, and an offline mock."""
 
-    def __init__(self, provider: str, model: str, max_tokens: int = 8192, timeout: int = 120) -> None:
+    def __init__(
+        self, provider: str, model: str, max_tokens: int = 8192, timeout: int = 120, effort: str = "high"
+    ) -> None:
+        self.effort = effort
         self.provider = provider.lower()
         self.model = model
         self.max_tokens = max_tokens
@@ -84,6 +87,8 @@ class LLMClient:
             return self._call_openai(system_prompt, user_text, imgs)
         if self.provider == "gemini":
             return self._call_gemini(system_prompt, user_text, imgs)
+        if self.provider == "codex":
+            return self._call_codex(system_prompt, user_text, imgs)
         raise ValueError(f"Unsupported provider: {self.provider!r}")
 
     def _post_json(self, url: str, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
@@ -174,6 +179,37 @@ class LLMClient:
         }
         return text, usage
 
+    def _call_codex(self, system_prompt: str, user_text: str, imgs: list[Path]) -> tuple[str, dict[str, int]]:
+        """One tool-free turn on the user's ChatGPT login (API keys are removed from the environment)."""
+        env = {k: v for k, v in os.environ.items() if k not in ("OPENAI_API_KEY", "CODEX_API_KEY")}
+        with tempfile.TemporaryDirectory(prefix="cb_codex_") as tmp:
+            sys_file = Path(tmp) / "system.txt"
+            sys_file.write_text(system_prompt)
+            work = Path(tmp) / "empty"
+            work.mkdir()
+            cmd = [
+                "codex", "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules",
+                "--skip-git-repo-check", "-C", str(work), "-s", "read-only", "-m", self.model,
+                "-c", f'model_reasoning_effort="{self.effort}"',
+                "-c", f"model_instructions_file={json.dumps(str(sys_file))}",
+                "-c", "project_doc_max_bytes=0", "-c", 'web_search="disabled"',
+            ]
+            for f in _CODEX_DISABLE:
+                cmd += ["--disable", f]
+            for p in imgs:
+                cmd += ["-i", str(p)]
+            for attempt in range(3):
+                try:
+                    r = subprocess.run(
+                        [*cmd, "-"], input=user_text, capture_output=True, text=True, env=env, timeout=900
+                    )
+                    return parse_codex_events(r.stdout)
+                except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                    if attempt == 2:
+                        raise RuntimeError(f"codex failed: {exc}") from exc
+                    time.sleep(10 * (attempt + 1))
+        raise AssertionError("unreachable")
+
     def _call_gemini(self, system_prompt: str, user_text: str, imgs: list[Path]) -> tuple[str, dict[str, int]]:
         api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
         if not api_key:
@@ -200,6 +236,43 @@ class LLMClient:
             "output_tokens": int(u.get("candidatesTokenCount") or 0),
         }
         return text, usage
+
+
+# Codex features that would let the model read files, browse or call other services.
+_CODEX_DISABLE = (
+    "shell_tool", "unified_exec", "code_mode_host", "apps", "plugins", "multi_agent", "goals", "hooks",
+    "image_generation", "view_image", "browser_use", "computer_use", "skill_search", "tool_suggest", "sleep_tool",
+)
+
+
+def parse_codex_events(stdout: str) -> tuple[str, dict[str, int]]:
+    """Final message and token usage from `codex exec --json`; rejects any reply that used a tool."""
+    text, usage, failure = "", {}, ""
+    for ln in stdout.splitlines():
+        if not ln.startswith("{"):
+            continue
+        ev = json.loads(ln)
+        item = ev.get("item") or {}
+        if ev.get("type") == "item.completed":
+            kind = item.get("type")
+            if kind == "agent_message":
+                text = item.get("text") or ""
+            elif kind not in ("reasoning", "error"):
+                raise RuntimeError(f"codex used a tool ({kind}); reply discarded")
+        elif ev.get("type") == "turn.completed":
+            u = ev.get("usage") or {}
+            cached = int(u.get("cached_input_tokens") or 0)
+            usage = {
+                "input_tokens": max(0, int(u.get("input_tokens") or 0) - cached),
+                "cache_read_tokens": cached,
+                "output_tokens": int(u.get("output_tokens") or 0),
+                "reasoning_tokens": int(u.get("reasoning_output_tokens") or 0),
+            }
+        elif ev.get("type") in ("turn.failed", "error"):
+            failure = str(ev.get("error") or ev.get("message"))
+    if not text or not usage:
+        raise RuntimeError(f"codex returned no answer: {failure or stdout[-300:]}")
+    return text, usage
 
 
 def _format_errors(build_res: dict[str, Any]) -> str:
@@ -238,30 +311,8 @@ def generate_one(
 
     with tempfile.TemporaryDirectory(prefix=f"cb_pd_{file_id}_") as tmp:
         tdir = Path(tmp)
-        input_images: list[Path] = []
+        input_images = [input_path]
         extra_user_text = f"Reconstruct sample `{file_id}` ({modality}) in clean Partdown 2."
-
-        if modality in IMAGE_MODALITIES:
-            input_images = [input_path]
-        else:
-            # Mesh-to-CAD: render multi-view sheet of input STL via warm PartUp session
-            mesh_sheet = tdir / "input_mesh_sheet.png"
-            src_in = f'partdown 2\npart "In" {{\n  m = import("{input_path.name}")\n}}\n'
-            mres = session.build_verify_render(
-                src_in,
-                base_dir=input_path.parent,
-                audit=False,
-                renders=[{"view": "sheet", "output": str(mesh_sheet), "force": True, "inline_base64": False}],
-            )
-            if mesh_sheet.is_file():
-                input_images = [mesh_sheet]
-            dims = mres.get("dimensions_mm")
-            bmin = mres.get("bbox_min_mm")
-            bmax = mres.get("bbox_max_mm")
-            extra_user_text = (
-                f"Reconstruct mesh sample `{file_id}` ({modality}) in Partdown 2.\n"
-                f"Measured input mesh: dimensions_mm={dims}, bbox_min={bmin}, bbox_max={bmax}."
-            )
 
         # Turn 1: initial Partdown draft
         turns += 1
@@ -330,11 +381,108 @@ def generate_one(
     }
 
 
+def generate_one_mesh(
+    file_id: str,
+    input_path: Path,
+    modality: str,
+    client: LLMClient,
+    session: PartupSession,
+    system_prompt: str,
+    refine_tmpl: str,
+    max_rounds: int = 4,
+    good_enough: float = 0.985,
+) -> dict[str, Any]:
+    """Draft from measurements, then repair or improve against the input mesh; keep the best program."""
+    from . import mesh_input as mi
+
+    t0 = time.perf_counter()
+    usage: dict[str, int] = {}
+    rounds: list[dict[str, Any]] = []
+    best: dict[str, Any] | None = None
+    code, error = "", ""
+
+    with tempfile.TemporaryDirectory(prefix="cb_pd_mesh_") as tmp:
+        tdir = Path(tmp)
+        mesh = mi.load_mesh(input_path)
+        target = mi.Target(mesh)
+        sheet = mi.draw_sheet(mesh, tdir / "target.png")
+        intro = f"Reconstruct this target mesh in Partdown 2.\n\n## Target measurements\n{mi.describe(mesh)}"
+
+        for n in range(max_rounds):
+            images = [sheet]
+            if n == 0:
+                prompt = intro
+            elif best is None:
+                prompt = (
+                    f"{intro}\n\n## Your previous program did not compile\n```partdown\n{code}```\n"
+                    f"Error:\n{error}\n\nReturn the complete corrected program only."
+                )
+            else:
+                note = ""
+                if error:
+                    note = f"\nYour last attempt to improve it failed, so it was discarded:\n{error}\n"
+                elif rounds[-1]["score"] < best["score"]:
+                    note = (
+                        f"\nYour last attempt to improve it matched worse (IoU {rounds[-1]['iou']:.3f}), "
+                        "so it was discarded. Try a different correction.\n"
+                    )
+                prompt = (
+                    refine_tmpl.replace("{TARGET}", intro)
+                    .replace("{REPORT}", mi.report(best["cmp"]))
+                    .replace("{NOTE}", note)
+                    .replace("{CODE}", best["code"].rstrip())
+                )
+                images.append(best["sheet"])
+            raw, u = client.generate(system_prompt, prompt, images)
+            _add_usage(usage, u)
+            code, error = extract_partdown(raw), ""
+            row: dict[str, Any] = {"ok": False, "score": 0.0, "iou": 0.0, "surface": 0.0}
+            rounds.append(row)
+            if re.search(r"\bimport\b", code):
+                error = "- `import` is not allowed"
+            else:
+                try:
+                    cand, res = session.compile_to_trimesh(code)
+                    if cand is None:
+                        error = _format_errors(res)
+                    else:
+                        cmp = target.compare(cand)
+                except Exception as exc:
+                    error = f"- {exc}"
+            if error:
+                row["error"] = error[:400]
+                continue
+            row.update(ok=True, **{k: round(cmp[k], 4) for k in ("score", "iou", "surface")})
+            if best is None or cmp["score"] > best["score"]:
+                best = {
+                    "code": code, "score": cmp["score"], "cmp": cmp, "round": n,
+                    "sheet": mi.draw_sheet(cand, tdir / f"cand{n}.png"),
+                }
+            if min(best["cmp"]["iou"], best["cmp"]["surface"]) >= good_enough:
+                break
+
+    return {
+        "file_id": file_id,
+        "generated": best["code"] if best else code,
+        "ok": best is not None,
+        "first_draft_ok": rounds[0]["ok"],
+        "turns": len(rounds),
+        "best_round": best["round"] if best else None,
+        "rounds": rounds,
+        "wall_s": round(time.perf_counter() - t0, 3),
+        "usage": usage,
+    }
+
+
 def _load_cheatsheet(partup_bin: Path) -> str:
     ref = REPO_ROOT / "reference" / "CHEATSHEET.md"
     if ref.is_file():
         return ref.read_text()
     return subprocess.check_output([str(partup_bin), "docs", "cheatsheet"], text=True)
+
+
+def _codex_version() -> str:
+    return subprocess.check_output(["codex", "--version"], text=True).strip().split()[-1]
 
 
 def run_generation(
@@ -350,19 +498,22 @@ def run_generation(
     jobs: int = 4,
     limit: int | None = None,
     resume: bool = True,
+    effort: str = "high",
+    max_rounds: int = 4,
 ) -> Path:
     _, ext = MODALITIES[modality]
     cheatsheet = _load_cheatsheet(partup_bin)
     prompt_file = "image_to_partdown.txt" if modality in IMAGE_MODALITIES else "mesh_to_partdown.txt"
     sys_tmpl = (REPO_ROOT / "prompts" / prompt_file).read_text()
-    system_prompt = sys_tmpl.replace("{CHEATSHEET}", cheatsheet).replace("{MESH_SUMMARY}", "(see user prompt)")
+    system_prompt = sys_tmpl.replace("{CHEATSHEET}", cheatsheet)
     critique_tmpl = (REPO_ROOT / "prompts" / "visual_critique.txt").read_text()
+    refine_tmpl = (REPO_ROOT / "prompts" / "mesh_refine.txt").read_text()
 
     out_root = REPO_ROOT / "tested_models" / run_name
     r1_dir = out_root / modality / "r1"
     r1_dir.mkdir(parents=True, exist_ok=True)
 
-    client = LLMClient(provider=provider, model=model)
+    client = LLMClient(provider=provider, model=model, effort=effort)
     tls = threading.local()
     sessions: list[PartupSession] = []
     sess_lock = threading.Lock()
@@ -407,6 +558,12 @@ def run_generation(
             results: list[dict[str, Any]] = []
             if todo:
                 def _worker(p: Path) -> dict[str, Any]:
+                    if modality not in IMAGE_MODALITIES:
+                        return generate_one_mesh(
+                            file_id=p.stem, input_path=p, modality=modality, client=client,
+                            session=get_session(), system_prompt=system_prompt,
+                            refine_tmpl=refine_tmpl, max_rounds=max_rounds,
+                        )
                     return generate_one(
                         file_id=p.stem,
                         input_path=p,
@@ -477,8 +634,12 @@ def run_generation(
         "splits": splits,
         "provider": provider,
         "model": model,
-        "max_repair_turns": max_repair_turns,
-        "visual_critique": visual_critique,
+        **(
+            {"max_repair_turns": max_repair_turns, "visual_critique": visual_critique}
+            if modality in IMAGE_MODALITIES
+            else {"max_rounds": max_rounds}
+        ),
+        **({"reasoning_effort": effort, "codex_version": _codex_version()} if provider == "codex" else {}),
         "partup_version": partup_ver,
         "git_commit": git_commit,
         "git_dirty": git_dirty,
@@ -497,11 +658,13 @@ def main() -> int:
     ap.add_argument("--modality", choices=list(MODALITIES), required=True)
     ap.add_argument("--splits", nargs="+", choices=list(ALL_SPLITS), default=list(ALL_SPLITS))
     ap.add_argument("--run", required=True, help="Output run name under tested_models/<run>")
-    ap.add_argument("--provider", choices=["anthropic", "openai", "gemini", "mock"], default="anthropic")
+    ap.add_argument("--provider", choices=["codex", "anthropic", "openai", "gemini", "mock"], default="anthropic")
     ap.add_argument("--model", default="claude-sonnet-4-6")
     ap.add_argument("--partup", type=Path, default=None)
     ap.add_argument("--max-repair-turns", type=int, default=1)
     ap.add_argument("--visual-critique", action="store_true")
+    ap.add_argument("--effort", default="high", help="Codex reasoning effort")
+    ap.add_argument("--max-rounds", type=int, default=4, help="Mesh modalities: model calls per sample")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--limit", type=int, default=None, help="Optional per-split sample limit")
     ap.add_argument("--no-resume", action="store_true")
@@ -521,6 +684,8 @@ def main() -> int:
         jobs=args.jobs,
         limit=args.limit,
         resume=not args.no_resume,
+        effort=args.effort,
+        max_rounds=args.max_rounds,
     )
     return 0
 

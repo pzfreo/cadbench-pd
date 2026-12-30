@@ -15,7 +15,7 @@ fetch = ["huggingface_hub>=0.25", "pyarrow>=16"]
 # Everything the pinned official scorer (.cadbench/CADBenchEval) imports
 eval = [
     "cadquery", "datasets", "manifold3d", "numpy>=1.26", "open3d", "pebble",
-    "pymeshlab", "scipy>=1.11", "tabulate", "torch", "tqdm", "trimesh>=4.0",
+    "pillow", "pymeshlab", "scipy>=1.11", "tabulate", "torch", "tqdm", "trimesh>=4.0",
 ]
 dev = ["pytest>=8.0"]
 

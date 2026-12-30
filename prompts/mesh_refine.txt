@@ -1,0 +1,13 @@
+{TARGET}
+
+## Your best program so far
+```partdown
+{CODE}
+```
+
+## Measured difference between that program and the target
+{REPORT}
+{NOTE}
+The first image is the target and the second is your model, drawn the same way.
+
+Find what causes the largest differences and fix them. Rethink the construction if the overall shape is wrong; otherwise correct dimensions, positions and missing features. Return the complete corrected program only.
