@@ -11,8 +11,12 @@ requires-python = ">=3.11"
 dependencies = []
 
 [project.optional-dependencies]
-fetch = ["datasets>=2.20", "pillow>=10.0", "tqdm>=4.66"]
-eval = ["trimesh>=4.0", "scipy>=1.11", "numpy>=1.26"]
+fetch = ["huggingface_hub>=0.25", "pyarrow>=16"]
+# Everything the pinned official scorer (.cadbench/CADBenchEval) imports
+eval = [
+    "cadquery", "datasets", "manifold3d", "numpy>=1.26", "open3d", "pebble",
+    "pymeshlab", "scipy>=1.11", "tabulate", "torch", "tqdm", "trimesh>=4.0",
+]
 dev = ["pytest>=8.0"]
 
 [tool.setuptools.packages.find]

@@ -14,6 +14,16 @@ SPLITS: dict[str, str] = {
     "benchO": "Objaverse (general 3D)",
 }
 
+# HF split name -> parquet shard filename prefix (dataset card `configs`)
+HF_FILE_PREFIX: dict[str, str] = {
+    "benchB": "bench0",
+    "benchF": "bench0F",
+    "benchE": "bench1A",
+    "benchA": "bench1B",
+    "benchM": "bench2",
+    "benchO": "bench3",
+}
+
 ALL_SPLITS: tuple[str, ...] = tuple(SPLITS.keys())
 
 # Modality dir name -> (HF dataset column, file extension)

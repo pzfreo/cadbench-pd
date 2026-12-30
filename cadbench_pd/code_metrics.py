@@ -19,7 +19,7 @@ PARTDOWN_OPERATIONS: dict[str, list[str]] = {
     "referencing_ops": [
         "part", "assembly", "sketch", "place", "xy", "xz", "yz",
         "edges", "faces", "near", "side", "top", "bottom", "front", "back",
-        "left", "right", "floor", "frame", "datum",
+        "left", "right", "floor", "start", "end", "sides", "walls", "frame", "datum",
     ],
     "solid_ops": [
         "extrude", "revolve", "loft", "sweep", "tube", "skin", "sculpt",
@@ -28,7 +28,7 @@ PARTDOWN_OPERATIONS: dict[str, list[str]] = {
     "sketch_ops": [
         "rect", "circle", "ellipse", "ngon", "polygon", "slot", "path",
         "line", "arc", "spline", "helix", "offset", "round", "spread",
-        "formula", "text", "close",
+        "formula", "text", "close", "stroke", "ring", "row",
     ],
     "refinement_ops": [
         "fillet", "chamfer", "shell", "hole", "draft", "thread",
@@ -40,7 +40,7 @@ PARTDOWN_OPERATIONS: dict[str, list[str]] = {
         "repeat", "spin", "mirror", "grid", "move", "turn", "rotate", "scale",
     ],
     "constraint_ops": [
-        "param", "check", "tolerance", "material",
+        "param", "check", "tolerance", "material", "fixed",
     ],
     "io_ops": [
         "import",
@@ -129,7 +129,7 @@ def count_operations(code: str) -> dict[str, Any]:
 
         # Count call-form `op(...)`, dot-selector `.top` / `.edges`, or block/decl keywords
         is_call = next_tok == "("
-        is_dot_selector = prev_tok == "." and tok in {"top", "bottom", "front", "back", "left", "right", "floor", "side", "edges", "faces", "near"}
+        is_dot_selector = prev_tok == "." and tok in {"top", "bottom", "front", "back", "left", "right", "floor", "start", "end", "sides", "walls", "side", "edges", "faces", "near"}
         is_block_decl = tok in _BLOCK_OR_DECL_OPS and prev_tok != "." and next_tok != "="
         if is_call or is_dot_selector or is_block_decl:
             detailed[tok] = detailed.get(tok, 0) + 1

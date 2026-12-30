@@ -1,13 +1,14 @@
-"""Local CADBench-compatible evaluator for Partdown JSONL submissions.
+"""Score Partdown JSONL submissions with the pinned official CADBench scorer.
 
-Computes:
-- Valid Shape Rate (VSR): fraction of Partdown programs compiling cleanly via PartUp
-- Code compactness: median `token_count`, `line_count`, and `total_operations`
-- Geometric fidelity (when `gt_stl` + `trimesh`/`scipy` and STL export are available):
-  unit-bbox-normalized surface Chamfer Distance, Surface IoU (@2% diag), and voxel IoU.
+Each program is compiled to a mesh by PartUp, then handed to CADBench's own
+`perform_evaluation` (.cadbench/, see tools/install_cadbench_eval.sh), so
+IoU / SIoU / CD are the leaderboard's metrics. Token and operation counts come
+from `code_metrics.py`. Aggregation follows CADBench's `collect_metrics.py`:
+median per (family, difficulty label), mean over labels, mean over families.
 
-Writes per-split `<split>_metrics.json` and a `results_summary.txt` matching
-CADBench's leaderboard parser keys.
+Writes `<split>_results/<split>_logs.json` (official per-sample schema) next to
+each JSONL, and `results_summary.json`. With `--baseline <dir>`, also reports a
+published model's per-sample logs restricted to exactly the same samples.
 """
 
 from __future__ import annotations
@@ -16,187 +17,195 @@ import argparse
 import json
 import math
 import statistics
+import sys
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 from .code_metrics import compute_code_metrics
-from .partup_session import PartupSession, find_partup
+from .partup_session import REPO_ROOT, PartupSession, find_partup
+
+OFFICIAL_EVAL_DIR = REPO_ROOT / ".cadbench" / "CADBenchEval"
+
+# metric key in per-sample logs -> (short name, failures count as zero)
+METRICS = {
+    "Aligned IoU": ("iou", True),
+    "Aligned Surface IoU": ("siou", True),
+    "Aligned Chamfer Distance": ("cd", False),
+    "token_count": ("tokens", False),
+    "total_operations": ("ops", False),
+}
+
+_session: PartupSession | None = None
+_perform_evaluation: Any = None
 
 
-def _normalize_unit_bbox(mesh: Any) -> Any:
-    """Center mesh at origin and scale longest bounding-box extent to 1.0."""
-    m = mesh.copy()
-    bounds = m.bounds
-    center = 0.5 * (bounds[0] + bounds[1])
-    extents = bounds[1] - bounds[0]
-    scale = float(max(extents))
-    if scale <= 1e-12:
-        return m
-    m.apply_translation(-center)
-    m.apply_scale(1.0 / scale)
-    return m
+def _init_worker(partup_bin: str) -> None:
+    """Load the heavy scorer imports up front so they don't eat a sample's timeout."""
+    global _session, _perform_evaluation
+    if not OFFICIAL_EVAL_DIR.is_dir():
+        raise RuntimeError("Official scorer missing. Run tools/install_cadbench_eval.sh")
+    sys.path.insert(0, str(OFFICIAL_EVAL_DIR))
+    from CADBench.Eval._main import perform_evaluation  # type: ignore
+
+    _perform_evaluation = perform_evaluation
+    _session = PartupSession(partup_bin)
 
 
-def _compute_geometry_metrics(pred_mesh: Any, gt_mesh: Any, n_points: int = 8192) -> dict[str, float]:
-    """Compute normalized Chamfer Distance, Surface IoU (@2% unit box), and voxel IoU."""
-    import numpy as np
-    from scipy.spatial import cKDTree  # type: ignore
-
-    p_norm = _normalize_unit_bbox(pred_mesh)
-    g_norm = _normalize_unit_bbox(gt_mesh)
-
-    p_pts, _ = p_norm.sample(n_points, return_index=True)
-    g_pts, _ = g_norm.sample(n_points, return_index=True)
-
-    d_pg, _ = cKDTree(g_pts).query(p_pts)
-    d_gp, _ = cKDTree(p_pts).query(g_pts)
-    cd = float(0.5 * (np.mean(d_pg) + np.mean(d_gp)))
-
-    # Surface IoU at threshold tau = 0.02 of unit bounding box
-    tau = 0.02
-    prec = float(np.mean(d_pg <= tau))
-    rec = float(np.mean(d_gp <= tau))
-    siou = (prec * rec) / (prec + rec - prec * rec) if (prec + rec) > 0 else 0.0
-
-    # Voxel volumetric IoU on 32^3 grid over [-0.55, 0.55]^3
-    try:
-        pitch = 1.0 / 32.0
-        pv = p_norm.voxelized(pitch).fill()
-        gv = g_norm.voxelized(pitch).fill()
-        p_set = set(map(tuple, np.round(pv.points / pitch).astype(int)))
-        g_set = set(map(tuple, np.round(gv.points / pitch).astype(int)))
-        union = len(p_set | g_set)
-        iou = float(len(p_set & g_set) / union) if union > 0 else 0.0
-    except Exception:
-        iou = 0.0
-
-    return {"iou": iou, "siou": siou, "cd": cd}
-
-
-def evaluate_jsonl(
-    jsonl_path: Path,
-    partup_bin: Path,
-    gt_split_dir: Path | None = None,
-    geometry: bool = False,
-) -> dict[str, Any]:
-    rows = [json.loads(ln) for ln in jsonl_path.read_text().splitlines() if ln.strip()]
-    per_sample: list[dict[str, Any]] = []
-
-    with PartupSession(partup_bin, max_cache_mb=256) as sess:
-        for row in rows:
-            fid = str(row["file_id"])
-            code = str(row.get("generated") or "")
-            cm = compute_code_metrics(code)
-
-            geom: dict[str, float] = {}
-            status = 0
-            detail = ""
-            if not code.strip():
-                detail = "empty generated program"
-            elif geometry and gt_split_dir is not None and (gt_split_dir / f"{fid}.stl").is_file():
-                try:
-                    import trimesh
-
-                    pred_mesh, bres = sess.compile_to_trimesh(code)
-                    if pred_mesh is not None and bres.get("ok"):
-                        gt_mesh = trimesh.load(str(gt_split_dir / f"{fid}.stl"), force="mesh")
-                        geom = _compute_geometry_metrics(pred_mesh, gt_mesh)
-                        status = 1
-                        detail = "ok"
-                    else:
-                        detail = f"compile failed: {bres.get('errors')}"
-                except Exception as exc:
-                    detail = f"eval error: {exc}"
-            else:
-                bres = sess.build_verify_render(code, audit=False)
-                if bres.get("ok") and (bres.get("solids") or 0) >= 1:
-                    status = 1
-                    detail = "ok"
-                else:
-                    detail = f"compile failed: {bres.get('errors')}"
-
-            per_sample.append({
-                "file_id": fid,
-                "status": status,
-                "detail": detail,
-                "token_count": cm["token_count"],
-                "line_count": cm["line_count"],
-                "total_operations": cm["total_operations"],
-                "iou": geom.get("iou", 0.0 if status == 0 else math.nan),
-                "siou": geom.get("siou", 0.0 if status == 0 else math.nan),
-                "cd": geom.get("cd", math.nan),
-            })
-
-    n = len(per_sample)
-    ok_rows = [r for r in per_sample if r["status"] == 1]
-    vsr = len(ok_rows) / n if n else 0.0
-    tok_med = statistics.median(r["token_count"] for r in ok_rows) if ok_rows else 0.0
-    op_med = statistics.median(r["total_operations"] for r in ok_rows) if ok_rows else 0.0
-
-    iou_vals = [r["iou"] for r in per_sample if not math.isnan(r["iou"])]
-    siou_vals = [r["siou"] for r in per_sample if not math.isnan(r["siou"])]
-    cd_vals = [r["cd"] for r in ok_rows if not math.isnan(r["cd"])]
-
+def _failed(status: int, details: str) -> dict[str, Any]:
     return {
-        "split": jsonl_path.stem,
-        "count": n,
-        "valid_count": len(ok_rows),
-        "vsr": round(vsr, 6),
-        "token_count_success_median": float(tok_med),
-        "total_operations_success_median": float(op_med),
-        "aligned_iou_adjusted_median": float(statistics.median(iou_vals)) if iou_vals else None,
-        "aligned_surface_iou_adjusted_median": float(statistics.median(siou_vals)) if siou_vals else None,
-        "aligned_chamfer_distance_success_median": float(statistics.median(cd_vals)) if cd_vals else None,
-        "samples": per_sample,
+        "Aligned IoU": 0.0,
+        "Aligned Chamfer Distance": math.nan,
+        "Aligned Surface IoU": 0.0,
+        "Naive IoU": 0.0,
+        "Naive Chamfer Distance": math.nan,
+        "Naive Surface IoU": 0.0,
+        "status": status,
+        "details": details,
     }
+
+
+def _score(code: str, gt_path: str) -> dict[str, Any]:
+    import trimesh
+
+    assert _session is not None
+    if not code.strip():
+        return _failed(0, "empty generated program")
+    mesh, res = _session.compile_to_trimesh(code)
+    if mesh is None:
+        return _failed(0, f"compile failed: {res.get('errors')}")
+    gt = trimesh.load(gt_path, file_type="stl", force="mesh")
+    return _perform_evaluation("", gt, generated_mesh=mesh)
+
+
+def score_run(
+    model_dir: Path, gt_dir: Path, partup_bin: Path, jobs: int, timeout: int
+) -> dict[str, list[dict[str, Any]]]:
+    """Return {split: per-sample rows in the official log schema}."""
+    import multiprocessing
+    from concurrent.futures import TimeoutError as FutTimeout
+
+    from pebble import ProcessPool  # type: ignore
+
+    manifest = json.loads((gt_dir.parent / "pilot_manifest.json").read_text())
+    labels = {
+        (s, r["file_id"]): r["label"] for s, m in manifest["splits"].items() for r in m["samples"]
+    }
+    items = []
+    for jp in sorted(model_dir.glob("bench?.jsonl")):
+        for ln in jp.read_text().splitlines():
+            if ln.strip():
+                row = json.loads(ln)
+                items.append((jp.stem, str(row["file_id"]), str(row.get("generated") or "")))
+    if not items:
+        raise SystemExit(f"No bench*.jsonl rows found in {model_dir}")
+
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPool(jobs, initializer=_init_worker, initargs=(str(partup_bin),), context=ctx) as pool:
+        futs = [
+            pool.schedule(_score, args=(code, str(gt_dir / split / f"{fid}.stl")), timeout=timeout)
+            for split, fid, code in items
+        ]
+        for (split, fid, code), fut in zip(items, futs):
+            try:
+                res = fut.result()
+            except FutTimeout:
+                res = _failed(2, "Code Execution Timeout")
+            except Exception as exc:
+                res = _failed(0, f"Worker error: {exc}")
+            cm = compute_code_metrics(code)
+            for k in ("token_count", "line_count", "total_operations"):
+                res[k] = cm[k]
+            out[split].append({"file_id": fid, **res, "label": labels.get((split, fid), "")})
+    return dict(out)
+
+
+def summarize(logs: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Aggregate per-sample logs the way CADBench's collect_metrics.py does."""
+    families: dict[str, dict[str, Any]] = {}
+    for split, rows in sorted(logs.items()):
+        cells: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            cells[r.get("label") or ""].append(r)
+        fam: dict[str, Any] = {"n": len(rows)}
+        fam["vsr"] = statistics.fmean(
+            sum(r["status"] == 1 for r in c) / len(c) for c in cells.values()
+        )
+        for key, (name, zero_fail) in METRICS.items():
+            meds = []
+            for c in cells.values():
+                vals = [
+                    (r[key] if r["status"] == 1 else 0.0)
+                    for r in c
+                    if r["status"] == 1 or zero_fail
+                ]
+                if vals:
+                    meds.append(statistics.median(vals))
+            fam[name] = statistics.fmean(meds) if meds else None
+        families[split] = fam
+    overall: dict[str, Any] = {"n": sum(f["n"] for f in families.values())}
+    for name in ("vsr", *(n for n, _ in METRICS.values())):
+        vals = [f[name] for f in families.values() if f[name] is not None]
+        overall[name] = statistics.fmean(vals) if vals else None
+    return {"families": families, "overall": overall}
+
+
+def load_baseline(base_dir: Path, logs: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    """Published per-sample logs restricted to the samples present in `logs`."""
+    out = {}
+    for split, rows in logs.items():
+        ref = {
+            str(r["file_id"]): r
+            for r in json.loads((base_dir / f"{split}_results" / f"{split}_logs.json").read_text())
+        }
+        missing = [r["file_id"] for r in rows if r["file_id"] not in ref]
+        if missing:
+            raise SystemExit(f"Baseline {base_dir} lacks {split} samples: {missing}")
+        out[split] = [{**ref[r["file_id"]], "label": r["label"]} for r in rows]
+    return out
+
+
+def print_table(title: str, summary: dict[str, Any]) -> None:
+    print(f"\n{title}")
+    print(f"{'family':8} {'n':>4} {'IoU':>6} {'SIoU':>6} {'CD':>6} {'VSR':>6} {'tokens':>7} {'ops':>6}")
+    for name, f in [*summary["families"].items(), ("OVERALL", summary["overall"])]:
+        def num(k: str, w: int, d: int) -> str:
+            return f"{'-':>{w}}" if f[k] is None else f"{f[k]:>{w}.{d}f}"
+        print(
+            f"{name:8} {f['n']:>4} {num('iou', 6, 3)} {num('siou', 6, 3)} {num('cd', 6, 3)} "
+            f"{num('vsr', 6, 3)} {num('tokens', 7, 0)} {num('ops', 6, 1)}"
+        )
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--model-dir", type=Path, required=True, help="Directory containing <split>.jsonl files (e.g. tested_models/<run>/<mod>/r1)")
-    ap.add_argument("--gt-dir", type=Path, default=None, help="Optional directory containing <split>/<file_id>.stl ground-truth meshes")
-    ap.add_argument("--geometry", action="store_true", help="Compute trimesh IoU/SIoU/CD against --gt-dir")
+    ap.add_argument("--model-dir", type=Path, required=True, help="e.g. tested_models/<run>/singleview/r1")
+    ap.add_argument("--gt-dir", type=Path, default=Path("benchmark_data/gt_stl"))
+    ap.add_argument("--baseline", type=Path, default=None,
+                    help="Published run dir, e.g. .cadbench/tested_models/claude4.7/singleview/r1")
     ap.add_argument("--partup", type=Path, default=None)
+    ap.add_argument("--jobs", type=int, default=6)
+    ap.add_argument("--timeout", type=int, default=30, help="Seconds per sample (official: 30)")
     args = ap.parse_args()
 
-    partup_bin = find_partup(args.partup)
-    jsonls = sorted(args.model_dir.glob("*.jsonl"))
-    if not jsonls:
-        raise SystemExit(f"No .jsonl files found in {args.model_dir}")
+    logs = score_run(args.model_dir, args.gt_dir, find_partup(args.partup), args.jobs, args.timeout)
+    for split, rows in logs.items():
+        d = args.model_dir / f"{split}_results"
+        d.mkdir(exist_ok=True)
+        (d / f"{split}_logs.json").write_text(json.dumps(rows, indent=2) + "\n")
+        for r in rows:
+            if r["status"] != 1:
+                print(f"[{split}/{r['file_id']}] status={r['status']} {str(r['details'])[:200]}")
 
-    split_reports = []
-    for jp in jsonls:
-        gt_split = (args.gt_dir / jp.stem) if args.gt_dir else None
-        rep = evaluate_jsonl(jp, partup_bin, gt_split_dir=gt_split, geometry=args.geometry)
-        (args.model_dir / f"{jp.stem}_metrics.json").write_text(json.dumps(rep, indent=2) + "\n")
-        split_reports.append(rep)
-        print(
-            f"[{rep['split']}] n={rep['count']} VSR={rep['vsr']:.3f} "
-            f"med_tokens={rep['token_count_success_median']:.0f} med_ops={rep['total_operations_success_median']:.0f}"
-            + (f" IoU={rep['aligned_iou_adjusted_median']:.3f}" if rep["aligned_iou_adjusted_median"] is not None else "")
-        )
-
-    avg_vsr = statistics.mean(r["vsr"] for r in split_reports)
-    avg_tok = statistics.mean(r["token_count_success_median"] for r in split_reports)
-    avg_ops = statistics.mean(r["total_operations_success_median"] for r in split_reports)
-    summary_lines = [
-        f"average_vsr_across_all_benches: {avg_vsr:.6f}",
-        f"average_token_count_success_only_median_across_all_benches: {avg_tok:.2f}",
-        f"average_total_operations_success_only_median_across_all_benches: {avg_ops:.2f}",
-    ]
-    ious = [r["aligned_iou_adjusted_median"] for r in split_reports if r["aligned_iou_adjusted_median"] is not None]
-    sious = [r["aligned_surface_iou_adjusted_median"] for r in split_reports if r["aligned_surface_iou_adjusted_median"] is not None]
-    cds = [r["aligned_chamfer_distance_success_median"] for r in split_reports if r["aligned_chamfer_distance_success_median"] is not None]
-    if ious:
-        summary_lines.insert(0, f"average_aligned_iou_adjusted_median_across_all_benches: {statistics.mean(ious):.6f}")
-    if sious:
-        summary_lines.insert(1, f"average_aligned_surface_iou_adjusted_median_across_all_benches: {statistics.mean(sious):.6f}")
-    if cds:
-        summary_lines.append(f"average_aligned_chamfer_distance_success_only_median_across_all_benches: {statistics.mean(cds):.6f}")
-
-    summary_path = args.model_dir.parent / "results_summary.txt"
-    summary_path.write_text("\n".join(summary_lines) + "\n")
-    print(f"\nWrote summary -> {summary_path}")
+    report = {"run": summarize(logs)}
+    print_table(f"Partdown: {args.model_dir}", report["run"])
+    if args.baseline:
+        report["baseline"] = summarize(load_baseline(args.baseline, logs))
+        print_table(f"Baseline, same samples: {args.baseline}", report["baseline"])
+    out = args.model_dir.parent / "results_summary.json"
+    out.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"\nWrote {out}")
     return 0
 
 

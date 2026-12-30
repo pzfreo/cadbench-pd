@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cadbench_pd.evaluate import evaluate_jsonl
+from cadbench_pd.evaluate import summarize
+from cadbench_pd.fetch_pilot import stratified_sample
 from cadbench_pd.generate import extract_partdown, run_generation
 from cadbench_pd.partup_session import PartupSession, find_partup
 
@@ -17,6 +18,26 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(extract_partdown(fenced).startswith("partdown 2"))
         raw = "partdown 2\npart \"B\" {}"
         self.assertTrue(extract_partdown(raw).startswith("partdown 2"))
+
+    def test_stratified_sample_is_balanced_and_seeded(self) -> None:
+        rows = [{"file_id": str(i), "label": lb} for lb in ("easy", "hard", "medium") for i in range(50)]
+        a = stratified_sample(rows, 10, seed=0)
+        self.assertEqual(a, stratified_sample(rows, 10, seed=0))
+        self.assertNotEqual(a, stratified_sample(rows, 10, seed=1))
+        counts = [sum(r["label"] == lb for r in a) for lb in ("easy", "medium", "hard")]
+        self.assertEqual(counts, [4, 3, 3])
+
+    def test_summarize_matches_official_aggregation(self) -> None:
+        def row(label: str, iou: float, status: int = 1) -> dict:
+            return {"label": label, "status": status, "Aligned IoU": iou, "Aligned Surface IoU": iou,
+                    "Aligned Chamfer Distance": 0.1 if status == 1 else float("nan"),
+                    "token_count": 10 if status == 1 else 999, "total_operations": 2}
+        fam = summarize({"benchB": [row("easy", 0.8), row("easy", 0.6), row("hard", 0.4), row("hard", 0.0, 0)]})
+        f = fam["families"]["benchB"]
+        self.assertAlmostEqual(f["iou"], (0.7 + 0.2) / 2)  # failures count as 0
+        self.assertAlmostEqual(f["vsr"], 0.75)
+        self.assertAlmostEqual(f["cd"], 0.1)  # successes only
+        self.assertEqual(f["tokens"], 10)
 
     def test_live_partup_session_and_mock_pipeline(self) -> None:
         try:
@@ -67,12 +88,9 @@ class PipelineTests(unittest.TestCase):
                 rows = [json.loads(ln) for ln in jsonl_path.read_text().splitlines() if ln.strip()]
                 self.assertEqual([r["file_id"] for r in rows], ["00000001", "00000002"])
                 self.assertTrue((out_root / "run_meta.json").is_file())
-
-                rep = evaluate_jsonl(jsonl_path, partup_bin, geometry=False)
-                self.assertEqual(rep["count"], 2)
-                self.assertEqual(rep["vsr"], 1.0)
-                self.assertGreater(rep["token_count_success_median"], 15)
-                self.assertGreaterEqual(rep["total_operations_success_median"], 4)
+                meta = json.loads((out_root / "run_meta.json").read_text())
+                self.assertEqual(meta["split_stats"]["benchB"]["compiled_ok"], 2)
+                self.assertEqual(meta["errors"], [])
             finally:
                 import shutil
 

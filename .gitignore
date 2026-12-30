@@ -1,3 +1,4 @@
+.cadbench/
 # Local runtime, dataset, and build artifacts
 .partup/
 benchmark_data/

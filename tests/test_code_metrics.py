@@ -65,6 +65,10 @@ class CodeMetricsTests(unittest.TestCase):
         self.assertEqual(count_lines(""), 0)
         self.assertEqual(compute_code_metrics("")["total_operations"], 0)
 
+    def test_pattern_and_selector_ops_are_counted(self) -> None:
+        code = "h = hole(b.end, at: ring(center: [0,0], d: 36, count: 6), d: 4)\nk = stroke([[0,0],[1,0]], width: 1)"
+        self.assertEqual(count_operations(code)["total_operations"], 4)  # hole, .end, ring, stroke
+
 
 if __name__ == "__main__":
     unittest.main()

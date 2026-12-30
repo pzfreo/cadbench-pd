@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +53,7 @@ def _b64_png(path: Path) -> str:
 class LLMClient:
     """Minimal stdlib HTTP client supporting Anthropic, OpenAI, Gemini, and offline mock."""
 
-    def __init__(self, provider: str, model: str, max_tokens: int = 2048, timeout: int = 120) -> None:
+    def __init__(self, provider: str, model: str, max_tokens: int = 8192, timeout: int = 120) -> None:
         self.provider = provider.lower()
         self.model = model
         self.max_tokens = max_tokens
@@ -92,8 +93,21 @@ class LLMClient:
             headers={"Content-Type": "application/json", **headers},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        for attempt in range(6):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:500]
+                if exc.code not in (408, 409, 429) and exc.code < 500 or attempt == 5:
+                    raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+                wait = float(exc.headers.get("retry-after") or 2 ** (attempt + 1))
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt == 5:
+                    raise
+                wait = 2 ** (attempt + 1)
+            time.sleep(min(wait, 60))
+        raise AssertionError("unreachable")
 
     def _call_anthropic(self, system_prompt: str, user_text: str, imgs: list[Path]) -> tuple[str, dict[str, int]]:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -262,6 +276,7 @@ def generate_one(
             else []
         )
         res = session.build_verify_render(code, base_dir=tdir, audit=False, renders=renders)
+        first_draft_ok = bool(res.get("ok"))
 
         # Repair loop if compile failed
         repairs = 0
@@ -307,6 +322,7 @@ def generate_one(
         "file_id": file_id,
         "generated": best_code,
         "ok": best_ok,
+        "first_draft_ok": first_draft_ok,
         "turns": turns,
         "repairs": repairs,
         "wall_s": round(time.perf_counter() - t0, 3),
@@ -363,6 +379,7 @@ def run_generation(
 
     total_usage: dict[str, int] = {}
     split_stats: dict[str, Any] = {}
+    errors: list[str] = []
     t_start = time.perf_counter()
 
     try:
@@ -403,9 +420,19 @@ def run_generation(
                     )
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-                    for r in ex.map(_worker, todo):
+                    futs = {ex.submit(_worker, p): p for p in todo}
+                    for fut in concurrent.futures.as_completed(futs):
+                        try:
+                            r = fut.result()
+                        except Exception as exc:
+                            # Not written to the JSONL: re-running resumes just these samples.
+                            errors.append(f"{split}/{futs[fut].stem}: {exc}")
+                            print(f"[{split}] ERROR {errors[-1]}", flush=True)
+                            continue
                         results.append(r)
                         _add_usage(total_usage, r["usage"])
+                        with open(r1_dir / f"{split}_gen.log.jsonl", "a") as flog:
+                            flog.write(json.dumps({k: v for k, v in r.items() if k != "generated"}) + "\n")
 
             merged = dict(existing)
             for r in results:
@@ -420,6 +447,7 @@ def run_generation(
                 "total": len(merged),
                 "generated_this_run": len(results),
                 "compiled_ok": ok_n,
+                "first_draft_ok": sum(1 for r in results if r["first_draft_ok"]),
                 "compile_rate": round(ok_n / max(1, len(results)), 4) if results else None,
             }
             print(f"[{split}] wrote {len(merged)} rows -> {jsonl_path} (compiled ok={ok_n}/{len(results)})", flush=True)
@@ -457,6 +485,7 @@ def run_generation(
         "elapsed_s": round(time.perf_counter() - t_start, 2),
         "usage": total_usage,
         "split_stats": split_stats,
+        "errors": errors,
     }
     (out_root / "run_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
     return out_root
