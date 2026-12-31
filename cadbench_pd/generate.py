@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import itertools
 import json
 import os
 import re
@@ -481,6 +482,12 @@ def _load_cheatsheet(partup_bin: Path) -> str:
     return subprocess.check_output([str(partup_bin), "docs", "cheatsheet"], text=True)
 
 
+def _read_rows(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    return {str(r["file_id"]): r for r in map(json.loads, filter(str.strip, path.read_text().splitlines()))}
+
+
 def _codex_version() -> str:
     return subprocess.check_output(["codex", "--version"], text=True).strip().split()[-1]
 
@@ -533,7 +540,27 @@ def run_generation(
     errors: list[str] = []
     t_start = time.perf_counter()
 
+    def _worker(p: Path) -> dict[str, Any]:
+        if modality not in IMAGE_MODALITIES:
+            return generate_one_mesh(
+                file_id=p.stem, input_path=p, modality=modality, client=client,
+                session=get_session(), system_prompt=system_prompt,
+                refine_tmpl=refine_tmpl, max_rounds=max_rounds,
+            )
+        return generate_one(
+            file_id=p.stem,
+            input_path=p,
+            modality=modality,
+            client=client,
+            session=get_session(),
+            system_prompt=system_prompt,
+            critique_tmpl=critique_tmpl,
+            max_repair_turns=max_repair_turns,
+            visual_critique=visual_critique,
+        )
+
     try:
+        todo: dict[str, list[Path]] = {}
         for split in splits:
             in_dir = data_dir / modality / split
             if not in_dir.is_dir():
@@ -542,72 +569,50 @@ def run_generation(
             files = sorted(in_dir.rglob(f"*.{ext}"))
             if limit is not None:
                 files = files[:limit]
-
             jsonl_path = r1_dir / f"{split}.jsonl"
-            existing: dict[str, dict[str, Any]] = {}
-            if resume and jsonl_path.is_file():
-                for ln in jsonl_path.read_text().splitlines():
-                    if not ln.strip():
-                        continue
-                    row = json.loads(ln)
-                    existing[str(row["file_id"])] = row
+            if not resume:
+                jsonl_path.unlink(missing_ok=True)
+            done = set(_read_rows(jsonl_path))
+            todo[split] = [p for p in files if p.stem not in done]
+            split_stats[split] = {"resumed": len(files) - len(todo[split]), "results": []}
+            print(f"[{split}] {len(files)} total ({len(done)} resumed, {len(todo[split])} to generate)", flush=True)
 
-            todo = [p for p in files if p.stem not in existing]
-            print(f"[{split}] {len(files)} total ({len(existing)} resumed, {len(todo)} to generate)", flush=True)
+        # One queue over all splits, taking a sample from each in turn, so no worker waits for a split to finish.
+        queue = [(s, p) for row in itertools.zip_longest(*todo.values()) for s, p in zip(todo, row) if p]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+            futs = {ex.submit(_worker, p): (split, p) for split, p in queue}
+            for n, fut in enumerate(concurrent.futures.as_completed(futs), 1):
+                split, p = futs[fut]
+                try:
+                    r = fut.result()
+                except Exception as exc:
+                    # Not written to the JSONL: re-running resumes just these samples.
+                    errors.append(f"{split}/{p.stem}: {exc}")
+                    print(f"[{n}/{len(queue)}] ERROR {errors[-1]}", flush=True)
+                    continue
+                split_stats[split]["results"].append(r)
+                _add_usage(total_usage, r["usage"])
+                with open(r1_dir / f"{split}.jsonl", "a") as fout:
+                    row = {"file_id": r["file_id"], "generated": r["generated"]}
+                    fout.write(json.dumps(row, ensure_ascii=False) + "\n")
+                with open(r1_dir / f"{split}_gen.log.jsonl", "a") as flog:
+                    flog.write(json.dumps({k: v for k, v in r.items() if k != "generated"}) + "\n")
+                print(f"[{n}/{len(queue)}] {split}/{p.stem} ok={r['ok']} turns={r['turns']}", flush=True)
 
-            results: list[dict[str, Any]] = []
-            if todo:
-                def _worker(p: Path) -> dict[str, Any]:
-                    if modality not in IMAGE_MODALITIES:
-                        return generate_one_mesh(
-                            file_id=p.stem, input_path=p, modality=modality, client=client,
-                            session=get_session(), system_prompt=system_prompt,
-                            refine_tmpl=refine_tmpl, max_rounds=max_rounds,
-                        )
-                    return generate_one(
-                        file_id=p.stem,
-                        input_path=p,
-                        modality=modality,
-                        client=client,
-                        session=get_session(),
-                        system_prompt=system_prompt,
-                        critique_tmpl=critique_tmpl,
-                        max_repair_turns=max_repair_turns,
-                        visual_critique=visual_critique,
-                    )
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-                    futs = {ex.submit(_worker, p): p for p in todo}
-                    for fut in concurrent.futures.as_completed(futs):
-                        try:
-                            r = fut.result()
-                        except Exception as exc:
-                            # Not written to the JSONL: re-running resumes just these samples.
-                            errors.append(f"{split}/{futs[fut].stem}: {exc}")
-                            print(f"[{split}] ERROR {errors[-1]}", flush=True)
-                            continue
-                        results.append(r)
-                        _add_usage(total_usage, r["usage"])
-                        with open(r1_dir / f"{split}_gen.log.jsonl", "a") as flog:
-                            flog.write(json.dumps({k: v for k, v in r.items() if k != "generated"}) + "\n")
-
-            merged = dict(existing)
-            for r in results:
-                merged[r["file_id"]] = {"file_id": r["file_id"], "generated": r["generated"]}
-
-            with open(jsonl_path, "w") as fout:
-                for fid in sorted(merged):
-                    fout.write(json.dumps(merged[fid], ensure_ascii=False) + "\n")
-
+        for split, stats in split_stats.items():
+            jsonl_path = r1_dir / f"{split}.jsonl"
+            rows = _read_rows(jsonl_path)
+            jsonl_path.write_text("".join(json.dumps(rows[k], ensure_ascii=False) + "\n" for k in sorted(rows)))
+            results = stats.pop("results")
             ok_n = sum(1 for r in results if r["ok"])
-            split_stats[split] = {
-                "total": len(merged),
-                "generated_this_run": len(results),
-                "compiled_ok": ok_n,
-                "first_draft_ok": sum(1 for r in results if r["first_draft_ok"]),
-                "compile_rate": round(ok_n / max(1, len(results)), 4) if results else None,
-            }
-            print(f"[{split}] wrote {len(merged)} rows -> {jsonl_path} (compiled ok={ok_n}/{len(results)})", flush=True)
+            stats.update(
+                total=len(rows),
+                generated_this_run=len(results),
+                compiled_ok=ok_n,
+                first_draft_ok=sum(1 for r in results if r["first_draft_ok"]),
+                compile_rate=round(ok_n / len(results), 4) if results else None,
+            )
+            print(f"[{split}] {len(rows)} rows -> {jsonl_path} (compiled ok={ok_n}/{len(results)})", flush=True)
     finally:
         for s in sessions:
             s.close()
